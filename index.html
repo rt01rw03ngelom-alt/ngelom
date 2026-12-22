@@ -2993,7 +2993,11 @@
    * Registrasi Web Push Native (Background Capability)
    */
   async function registrasiWebPush() {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    if (!window.isSecureContext) {
+      console.info('Web Push dinonaktifkan karena halaman bukan HTTPS atau localhost.');
+      return;
+    }
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
       console.warn('Web Push tidak didukung di browser ini.');
       return;
     }
@@ -3002,27 +3006,12 @@
       const registration = await navigator.serviceWorker.register('sw.js');
       console.log('Service Worker aktif:', registration.scope);
 
-      // Minta izin notifikasi
-      const permission = await Notification.requestPermission();
-      if (permission !== 'granted') return;
-
-      // Subscribe ke Push Service
-      let subscription = await registration.pushManager.getSubscription();
-      
-      if (!subscription) {
-        subscription = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
-        });
+      if (Notification.permission === 'granted') {
+        subscribeUserToPush(true);
       }
 
-      // Kirim Subscription ke GAS
-      google.script.run.withSuccessHandler(function(res) {
-        console.log('Web Push Subscription tersinkronisasi ke server.');
-      }).savePushSubscription(JSON.stringify(subscription), currentUser.email);
-
     } catch (err) {
-      console.error('Gagal registrasi Web Push:', err);
+      console.warn('Registrasi Web Push tidak dapat dijalankan:', err.message || err.name);
     }
   }
 
@@ -3232,7 +3221,11 @@
 
   // ======================== MEDIA HELPERS ========================
   function checkAndRequestNotificationPermission(silent) {
-    if (!("Notification" in window)) {
+    if (!window.isSecureContext) {
+      console.info('Notifikasi memerlukan HTTPS atau localhost.');
+      return;
+    }
+    if (!("Notification" in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
       console.warn('Browser ini tidak mendukung notifikasi.');
       return;
     }
@@ -3262,7 +3255,9 @@
   }
 
   function subscribeUserToPush(silent) {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+    if (!window.isSecureContext) return;
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
 
     navigator.serviceWorker.ready.then(function(registration) {
       return registration.pushManager.getSubscription().then(function(subscription) {
@@ -3281,7 +3276,11 @@
         });
       });
     }).catch(function(err) {
-      console.error('Push Subscription Error:', err);
+      if (err && err.name === 'AbortError') {
+        console.info('Push service browser tidak tersedia. PWA tetap berjalan; polling notifikasi aplikasi tetap aktif.');
+      } else {
+        console.warn('Push Subscription tidak dapat dibuat:', err.message || err.name);
+      }
     });
   }
 
@@ -4578,6 +4577,12 @@
     return role === 'admin' || role === 'pengurus rt' || hasPermission('rt_iuran_manage');
   }
 
+  function isRondaManager() {
+    var role = (currentUser.role || '').toLowerCase();
+    if (role === 'warga') return false;
+    return role === 'admin' || role === 'pengurus rt' || hasPermission('rt_ronda_crud') || hasPermission('rt_ronda_absen');
+  }
+
   /**
    * MASALAH 2: Sinkronisasi Navigasi Terpusat (Idempotent)
    * Mengatur warna aktif menu (khususnya Profil) secara konsisten.
@@ -5418,6 +5423,9 @@
   function bukaRonda() {
     sembunyikanSemuaLayar();
     document.getElementById('rondaView').style.display = 'block';
+    var rondaManager = isRondaManager();
+    document.getElementById('rondaBtnTambah').style.display = rondaManager ? 'flex' : 'none';
+    document.getElementById('rondaFormCrud').style.display = 'none';
     muatTahunRondaList();
     // Muat Engine Ronda untuk Beranda & Fitur Share
     muatRondaHariIni(false); 
@@ -5928,7 +5936,8 @@ function bukaJadwal() {
 
     list.innerHTML = '';
     if (filtered.length > 0) {
-      var canManageAbsensi = hasPermission('rt_ronda_absen');
+      var canManageAbsensi = isRondaManager();
+      var canViewAbsensi = ['admin', 'pengurus rt', 'warga'].indexOf((currentUser.role || '').toLowerCase()) !== -1;
       var columnCount = 5;
       var html = `<div class="card-item" style="margin-bottom:12px; padding:12px 16px; display:flex; align-items:center; gap:8px; color:var(--text-main);">
         <i class="material-icons" style="color:var(--primary-color);">location_on</i>
@@ -5983,13 +5992,21 @@ function bukaJadwal() {
           var status = jenis === 'datang' ? item.absensiDatang : item.absensiPulang;
           return namaPetugas.map(function(nama) {
             var checked = status && status[nama] === true ? ' checked' : '';
+            if (!canManageAbsensi) {
+              var label = checked ? 'Hadir' : 'Belum dicatat';
+              var color = checked ? '#10b981' : '#64748b';
+              return `<div style="display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; box-sizing:border-box; margin:0; padding:6px 4px; border-bottom:1px solid var(--border-color);">
+                <span style="flex:1; text-align:left;">${escapeHtml(nama)}</span>
+                <strong style="color:${color}; font-size:11px;">${label}</strong>
+              </div>`;
+            }
             return `<label style="display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; box-sizing:border-box; margin:0; padding:6px 4px; white-space:normal; cursor:pointer; border-bottom:1px solid var(--border-color);">
               <span style="flex:1; text-align:left;">${escapeHtml(nama)}</span>
               <input type="checkbox" aria-label="Absensi ${jenis} ${escapeHtml(nama)}" data-row="${Number(item.row)}" data-date="${escapeHtml(item.tanggal)}" data-group="${escapeHtml(item.kelompok)}" data-person="${escapeHtml(nama)}" data-kind="${jenis}" onchange="simpanAbsensiRonda(this)"${checked} style="flex:0 0 18px; width:18px; min-width:18px; height:18px; padding:0; margin:0; accent-color:var(--primary-color); cursor:pointer;">
             </label>`;
           }).join('');
         };
-        var aksi = hasPermission('rt_ronda_crud') ? 
+        var aksi = isRondaManager() ? 
           `<div style="display: flex; gap: 4px; flex-wrap: nowrap;">
             <button class="btn-small" onclick="editRonda(${item.row},'${item.tanggal}','${item.kelompok.replace(/'/g,"\\'")}','${item.petugas.replace(/'/g,"\\'").replace(/\n/g,"\\n")}')">
               <i class="material-icons" style="font-size:14px;">edit</i>
@@ -5998,7 +6015,7 @@ function bukaJadwal() {
               <i class="material-icons" style="font-size:14px;">delete</i>
             </button>
           </div>` : '-';
-        if (canManageAbsensi) {
+        if (canViewAbsensi) {
           attendanceCards.push(`<article class="card-item" style="margin-bottom:12px; padding:14px;">
             <h4 style="margin:0 0 10px; color:var(--text-main);">${escapeHtml(item.tanggal)} · ${escapeHtml(item.kelompok)}</h4>
             <div style="display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px;">
@@ -6022,7 +6039,7 @@ function bukaJadwal() {
         </tr>`;
       });
       html += '</tbody></table>';
-      if (canManageAbsensi) {
+      if (canViewAbsensi) {
         html += `<section style="margin-top:18px;">
           <h3 style="margin:0 0 12px; color:var(--text-main);">Absensi Ronda</h3>
           ${attendanceCards.join('')}
@@ -6044,7 +6061,7 @@ function bukaJadwal() {
   }
 
   function simpanAbsensiRonda(checkbox) {
-    if (!hasPermission('rt_ronda_absen')) {
+    if (!isRondaManager()) {
       checkbox.checked = !checkbox.checked;
       showError('Anda tidak memiliki akses untuk mengelola absensi ronda.');
       return;
@@ -6133,9 +6150,9 @@ function bukaJadwal() {
       filterBulan.value = String(bulanSkrg);
 
       // Ensure button visibility is updated here too
-      document.getElementById('btnSalinRondaWa').style.display = hasPermission('rt_ronda_crud') ? 'block' : 'none';
+      document.getElementById('btnSalinRondaWa').style.display = 'flex';
       muatDataRonda();
-    }).getTahunRondaList();
+    }).getTahunRondaList(currentToken);
   }
 
   function editNamaProfil() {
@@ -6204,7 +6221,7 @@ function bukaJadwal() {
   }
 
   function bukaFormRonda() {
-    if (!hasPermission('rt_ronda_crud')) { showError('Anda tidak memiliki izin untuk menambah jadwal ronda.'); return; }
+    if (!isRondaManager()) { showError('Anda tidak memiliki izin untuk menambah jadwal ronda.'); return; }
     document.getElementById('rondaRow').value = '';
     document.getElementById('rondaTanggal').value = new Date().toISOString().slice(0, 10);
     document.getElementById('rondaKelompok').value = '';
@@ -6214,7 +6231,7 @@ function bukaJadwal() {
   }
 
   function editRonda(row, tanggal, kelompok, petugas) {
-    if (!hasPermission('rt_ronda_crud')) { showError('Anda tidak memiliki izin untuk mengedit jadwal ronda.'); return; }
+    if (!isRondaManager()) { showError('Anda tidak memiliki izin untuk mengedit jadwal ronda.'); return; }
     document.getElementById('rondaRow').value = row;
     document.getElementById('rondaTanggal').value = tanggal;
     document.getElementById('rondaKelompok').value = kelompok;
@@ -6224,7 +6241,7 @@ function bukaJadwal() {
   }
 
   function simpanDataRonda() {
-    if (!hasPermission('rt_ronda_crud')) { showError('Anda tidak memiliki izin untuk menyimpan jadwal ronda.'); return; }
+    if (!isRondaManager()) { showError('Anda tidak memiliki izin untuk menyimpan jadwal ronda.'); return; }
     var row = document.getElementById('rondaRow').value;
     var tanggal = document.getElementById('rondaTanggal').value;
     var kelompok = document.getElementById('rondaKelompok').value;
@@ -6244,11 +6261,11 @@ function bukaJadwal() {
       } else {
         showError(res.pesan);
       }
-    }).simpanRonda(row, tanggal, kelompok, petugas);
+    }).simpanRonda(row, tanggal, kelompok, petugas, currentToken);
   }
 
   function hapusRonda(row) {
-    if (!hasPermission('rt_ronda_crud')) { showError('Anda tidak memiliki izin untuk menghapus jadwal ronda.'); return; }
+    if (!isRondaManager()) { showError('Anda tidak memiliki izin untuk menghapus jadwal ronda.'); return; }
     showConfirm('Yakin hapus jadwal ronda ini?').then(function(res) {
       if (res.isConfirmed) {
         showLoading('Menghapus jadwal ronda...');
@@ -6263,7 +6280,7 @@ function bukaJadwal() {
         }).withFailureHandler(function(err) {
           Swal.close();
           showError('Gagal menghapus jadwal ronda: ' + err.message);
-        }).hapusRonda(row);
+        }).hapusRonda(row, currentToken);
       }
     });
   }
