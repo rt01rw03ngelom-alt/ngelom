@@ -2878,6 +2878,7 @@
       <i class="material-icons" style="position:absolute; left:12px; top:50%; transform:translateY(-50%); color:var(--text-muted);">search</i>
       <input type="text" id="iuranSearchInput" placeholder="Cari nama warga di tabel iuran..." onkeyup="cariWargaIuran()" style="padding-left:40px; margin:0;">
     </div>
+    <div id="iuranWargaSummary" style="display:none; margin-bottom:1rem;"></div>
 
     <div style="display:flex; gap:0.75rem; margin-bottom:1rem; align-items:center; flex-wrap:wrap;">
       <label>Tahun Iuran:</label>
@@ -4571,6 +4572,12 @@
     return currentUser.permissions.indexOf(permKey) !== -1;
   }
 
+  function isIuranManager() {
+    var role = (currentUser.role || '').toLowerCase();
+    if (role === 'warga') return false;
+    return role === 'admin' || role === 'pengurus rt' || hasPermission('rt_iuran_manage');
+  }
+
   /**
    * MASALAH 2: Sinkronisasi Navigasi Terpusat (Idempotent)
    * Mengatur warna aktif menu (khususnya Profil) secara konsisten.
@@ -4734,7 +4741,7 @@
       { title: "Daftar Kader Pengurus", icon: "account_tree", roles: ["admin", "pengurus rt", "warga"], action: "bukaKontak", perm: "rt_kontak" },
       { title: "Kirim Pengaduan", icon: "rate_review", roles: ["admin", "pengurus rt", "warga"], action: "bukaFormPengaduan", perm: "rt_pengaduan_kirim" },
       { title: "Laporan Kas Warga", icon: "account_balance_wallet", roles: ["admin", "pengurus rt", "warga"], action: "bukaKas", perm: "rt_kas" },
-      { title: "Manajemen Iuran Warga", icon: "payments", roles: ["admin"], action: "bukaIuran", perm: "rt_iuran_manage" },
+      { title: "Manajemen Iuran Warga", icon: "payments", roles: ["admin", "pengurus rt", "warga"], action: "bukaIuran", perm: "rt_iuran_manage" },
       { title: "Galeri Kegiatan", icon: "photo_library", roles: ["admin", "pengurus rt", "warga"], action: "bukaGaleri", perm: "rt_galeri" },
       { title: "Laporan Pengaduan", icon: "admin_panel_settings", roles: ["admin", "pengurus rt"], action: "bukaLaporanAdmin", perm: "rt_pengaduan_admin" }
     ],
@@ -7907,7 +7914,7 @@ function bukaJadwal() {
     }).withFailureHandler(function(err) {
       Swal.close(); // Ensure loading is closed if this fails
       showError('Gagal memuat daftar tahun iuran: ' + err.message);
-    }).getTahunIuranList();
+    }).getTahunIuranList(currentToken);
   }
 
   function muatTabelIuran(callback) {
@@ -7918,13 +7925,13 @@ function bukaJadwal() {
 
     showLoading('Memuat data iuran...');
     var p1 = new Promise(function(resolve, reject) {
-      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).getDaftarKategori();
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).getDaftarKategori(currentToken);
     });
     var p2 = new Promise(function(resolve, reject) {
-      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).getDaftarWarga();
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).getDaftarWarga(currentToken);
     });
     var p3 = new Promise(function(resolve, reject) {
-      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).getIuranPerTahun(tahun);
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).getIuranPerTahun(tahun, currentToken);
     });
 
     Promise.all([p1, p2, p3]).then(function(results) {
@@ -7962,6 +7969,28 @@ function bukaJadwal() {
         }
       }
       iuranData = rows;
+      var wargaSummary = document.getElementById('iuranWargaSummary');
+      if (wargaSummary) {
+        if (!isIuranManager() && rows.length === 1) {
+          var ownRow = rows[0];
+          var category = daftarKategori.find(function(k) { return k.nama === ownRow.kategori; });
+          var monthlyNominal = category ? category.nominal : 0;
+          var paidMonths = ownRow.iuranBulanan.filter(function(v) { return v > 0; }).length;
+          var paidAmount = paidMonths * monthlyNominal;
+          var totalAmount = 12 * monthlyNominal;
+          var remainingAmount = Math.max(0, totalAmount - paidAmount);
+          wargaSummary.style.display = 'grid';
+          wargaSummary.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
+          wargaSummary.style.gap = '8px';
+          wargaSummary.innerHTML =
+            '<div class="summary-card"><span class="summary-label">Kategori Iuran</span><strong>' + (ownRow.kategori || '-') + '</strong></div>' +
+            '<div class="summary-card"><span class="summary-label">Nominal/Bulan</span><strong>Rp ' + monthlyNominal.toLocaleString('id-ID') + '</strong></div>' +
+            '<div class="summary-card"><span class="summary-label">Sudah Dibayar</span><strong>Rp ' + paidAmount.toLocaleString('id-ID') + '</strong></div>' +
+            '<div class="summary-card"><span class="summary-label">Sisa Tagihan</span><strong>Rp ' + remainingAmount.toLocaleString('id-ID') + '</strong></div>';
+        } else {
+          wargaSummary.style.display = 'none';
+        }
+      }
       muatOpsiKategoriIuran(rows);
       cariWargaIuran();
       if (callback) callback();
@@ -8044,7 +8073,7 @@ function bukaJadwal() {
     headerHtml += '<th>Aksi</th>';
     thead.innerHTML = headerHtml;
     tbody.innerHTML = '';
-    var isAdmin = hasPermission('rt_iuran_manage');
+    var isAdmin = isIuranManager();
     var kategoriGroups = new Map();
     rows.forEach(function(row) {
       var kategori = (row.kategori || '').trim();
@@ -8107,12 +8136,15 @@ function bukaJadwal() {
           select.addEventListener('change', function() {
             rowData.kategori = this.value;
             this.title = this.options[this.selectedIndex].text;
-            google.script.run.updateKategoriWarga(rowData.nama, thn, this.value);
+            google.script.run.updateKategoriWarga(rowData.nama, thn, this.value, currentToken);
           });
         })(row, tahun);
         tdKategori.appendChild(select);
       } else {
-        tdKategori.innerText = row.kategori || '-';
+        var kategoriView = daftarKategori.find(function(k) { return k.nama === row.kategori; });
+        tdKategori.innerText = row.kategori
+          ? row.kategori + (kategoriView ? ' - Rp ' + kategoriView.nominal.toLocaleString('id-ID') + '/bulan' : '')
+          : '-';
       }
       tr.appendChild(tdKategori);
       for (var bln = 0; bln < 12; bln++) {
@@ -8136,7 +8168,7 @@ function bukaJadwal() {
               if (lunasNow) currentRow.classList.add('row-lunas');
               else currentRow.classList.remove('row-lunas');
 
-              google.script.run.updateIuranCell(rowData.nama, thn, blnIdx+1, rowData.iuranBulanan[blnIdx]);
+              google.script.run.updateIuranCell(rowData.nama, thn, blnIdx+1, rowData.iuranBulanan[blnIdx], currentToken);
             };
           })(row, bln, tahun, tr);
           td.appendChild(chk);
@@ -8191,7 +8223,7 @@ function bukaJadwal() {
           Swal.close();
           if (res.status === 'success') { showSuccess(res.pesan); muatTabelIuran(); }
           else { showError(res.pesan); }
-        }).gantiNamaWargaIuran(namaLama, result.value);
+        }).gantiNamaWargaIuran(namaLama, result.value, currentToken);
       }
     });
   }
@@ -8211,7 +8243,7 @@ function bukaJadwal() {
         }).withFailureHandler(function(err) {
           Swal.close();
           showError('Gagal menghapus data iuran: ' + err.message);
-        }).hapusIuranWarga(nama, tahun);
+        }).hapusIuranWarga(nama, tahun, currentToken);
       }
     });
   }
@@ -8269,7 +8301,7 @@ function bukaJadwal() {
     }).withFailureHandler(function(err) {
       Swal.close(); // Ensure loading is closed if this fails
       showError('Gagal memuat daftar kategori: ' + err.message);
-    }).getDaftarKategori();
+    }).getDaftarKategori(currentToken);
   }
 
   function tambahKategoriIuran() {
@@ -8294,7 +8326,7 @@ function bukaJadwal() {
       }
     }).withFailureHandler(function(err) {
       showError(err.message || 'Terjadi kesalahan saat menambah kategori.');
-    }).tambahKategori(nama, nominal);
+    }).tambahKategori(nama, nominal, currentToken);
   }
 
   function editKategoriIuran(id, namaLama, nominalLama) {
@@ -8328,7 +8360,7 @@ function bukaJadwal() {
           }
         }).withFailureHandler(function(err) {
           showError(err.message || 'Terjadi kesalahan saat mengubah kategori.');
-        }).editKategori(id, v.nama, v.nominal);
+        }).editKategori(id, v.nama, v.nominal, currentToken);
       }
     });
   }
@@ -8347,7 +8379,7 @@ function bukaJadwal() {
           }
         }).withFailureHandler(function(err) {
           showError(err.message || 'Terjadi kesalahan saat menghapus kategori.');
-        }).hapusKategori(id);
+        }).hapusKategori(id, currentToken);
       }
     });
   }
@@ -8385,7 +8417,7 @@ function bukaJadwal() {
     }).withFailureHandler(function(err) {
       Swal.close(); // Ensure loading is closed if this fails
       showError('Gagal memuat daftar warga: ' + err.message);
-    }).getDaftarWarga();
+    }).getDaftarWarga(currentToken);
   }
 
   function tambahWargaIuran() {
@@ -8405,7 +8437,7 @@ function bukaJadwal() {
       }
     }).withFailureHandler(function(err) {
       showError(err.message || 'Terjadi kesalahan saat menambah warga.');
-    }).tambahWargaIuran(nama);
+    }).tambahWargaIuran(nama, currentToken);
   }
 
   function tutupModalWarga() {
@@ -8432,7 +8464,7 @@ function bukaJadwal() {
     document.getElementById('iuranView').style.display = 'block';
     history.pushState({view: 'iuranView', tab: 'warga', onLoad: 'loadTahunIuranOptions'}, '', '#iuran');
     var iuranAdminDiv = document.getElementById('iuranAdminButtons');
-    if (hasPermission('rt_iuran_manage')) {
+    if (isIuranManager()) {
       iuranAdminDiv.innerHTML = '<button class="btn-small" onclick="bukaFormKategoriIuran()">Kelola Kategori Iuran</button>'
         + '<button class="btn-small" onclick="bukaFormWarga()">Kelola Nama Warga</button>';
     } else {
